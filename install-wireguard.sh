@@ -121,9 +121,9 @@ install_pkgs() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     wait_for_apt
-    apt-get -o DPkg::Lock::Timeout=600 update -y
-    apt-get -o DPkg::Lock::Timeout=600 install -y wireguard-tools iptables curl iproute2
-    apt-get -o DPkg::Lock::Timeout=600 install -y qrencode || warn "qrencode 安装失败，将无法显示二维码"
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true update -y
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y wireguard-tools iptables curl iproute2
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y qrencode || warn "qrencode 安装失败，将无法显示二维码"
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y epel-release >/dev/null 2>&1 || true
     dnf install -y wireguard-tools iptables curl iproute

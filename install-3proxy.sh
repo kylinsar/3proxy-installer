@@ -215,8 +215,8 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     wait_for_apt
-    apt-get -o DPkg::Lock::Timeout=600 update -y
-    apt-get -o DPkg::Lock::Timeout=600 install -y build-essential curl ca-certificates tar libssl-dev
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true update -y
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y build-essential curl ca-certificates tar libssl-dev
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y gcc make curl ca-certificates tar openssl-devel
   elif command -v yum >/dev/null 2>&1; then
