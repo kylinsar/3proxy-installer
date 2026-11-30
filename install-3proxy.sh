@@ -13,6 +13,8 @@
 #   check       检查运行状态（有异常时退出码为 1）
 #   info        查看账号与连接信息
 #   port [S] [H] 修改端口：S=SOCKS5 端口，H=HTTP 端口（r 随机，0 关闭，不填则交互询问）
+#   lines       多线路：本机每个 IP 一条线路，连接哪个 IP 就从哪个 IP 出去
+#   lines off   恢复单线路
 #   start | stop | restart
 #   log         查看日志
 #   uninstall   卸载
@@ -103,6 +105,26 @@ get_ip() {
     [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="<服务器IP>"
   fi
   echo "$PUBLIC_IP"
+}
+
+# ---------- 多线路相关 ----------
+# 配置中多线路使用的出口 IP（每行一个；单线路时无输出）
+config_line_ips() {
+  [[ -f "$CONF_FILE" ]] || return 0
+  { grep -E '^[[:space:]]*(proxy|socks)[[:space:]]' "$CONF_FILE" || true; } \
+    | grep -oE -- '-e[0-9.]+' | cut -c3- | awk '!seen[$0]++' || true
+}
+
+# 本机网卡上的全局 IPv4 地址（排除 docker / wg 等虚拟网卡）
+local_ipv4s() {
+  ip -4 -o addr show scope global 2>/dev/null \
+    | awk '$2 !~ /^(docker|br-|veth|wg|tun|tap|virbr|lo)/ { split($4, a, "/"); print a[1] }' \
+    | awk '!seen[$0]++' || true
+}
+
+# 从某个本机 IP 发出请求时，外界看到的公网 IP
+public_ip_of() {
+  curl -4 -fsS --max-time 6 --interface "$1" https://api.ipify.org 2>/dev/null || true
 }
 
 # =====================================================================
@@ -343,8 +365,22 @@ show_info() {
   echo " 日志目录  : ${LOG_DIR}"
   echo " 用户名    : ${CFG_USER}"
   echo " 密码      : ${CFG_PASS}"
-  if [[ -n "$CFG_SOCKS" ]]; then echo " SOCKS5    : socks5://${CFG_USER}:${CFG_PASS}@${ip}:${CFG_SOCKS}"; fi
-  if [[ -n "$CFG_HTTP"  ]]; then echo " HTTP      : http://${CFG_USER}:${CFG_PASS}@${ip}:${CFG_HTTP}"; fi
+  local lips=() lip pub i=0
+  while IFS= read -r lip; do [[ -n "$lip" ]] && lips+=("$lip"); done < <(config_line_ips)
+  if (( ${#lips[@]} == 0 )); then
+    if [[ -n "$CFG_SOCKS" ]]; then echo " SOCKS5    : socks5://${CFG_USER}:${CFG_PASS}@${ip}:${CFG_SOCKS}"; fi
+    if [[ -n "$CFG_HTTP"  ]]; then echo " HTTP      : http://${CFG_USER}:${CFG_PASS}@${ip}:${CFG_HTTP}"; fi
+  else
+    echo " 线路模式  : 多线路，共 ${#lips[@]} 条（连接哪个 IP，就从哪个 IP 出去）"
+    for lip in "${lips[@]}"; do
+      i=$((i + 1))
+      pub="$(public_ip_of "$lip")"
+      echo " ---- 线路 ${i}：出口 IP ${pub:-未知（本机地址 ${lip}）}"
+      pub="${pub:-$lip}"
+      if [[ -n "$CFG_SOCKS" ]]; then echo "   SOCKS5  : socks5://${CFG_USER}:${CFG_PASS}@${pub}:${CFG_SOCKS}"; fi
+      if [[ -n "$CFG_HTTP"  ]]; then echo "   HTTP    : http://${CFG_USER}:${CFG_PASS}@${pub}:${CFG_HTTP}"; fi
+    done
+  fi
   echo "================================================="
 }
 
@@ -402,22 +438,27 @@ check_status() {
     fi
   done
 
-  # 5. 本机代理连通性
+  # 5. 本机代理连通性（多线路时逐条测试）
   if [[ -n "${CFG_USER:-}" ]]; then
-    local out
-    for name in SOCKS5 HTTP; do
-      if [[ $name == SOCKS5 ]]; then
-        p="${CFG_SOCKS:-}"; [[ -n "$p" ]] || continue
-        out="$(curl -sS --max-time 10 -x "socks5h://127.0.0.1:${p}" -U "${CFG_USER}:${CFG_PASS}" https://api.ipify.org 2>&1 || echo "__FAIL__ $?")"
-      else
-        p="${CFG_HTTP:-}"; [[ -n "$p" ]] || continue
-        out="$(curl -sS --max-time 10 -x "http://127.0.0.1:${p}" -U "${CFG_USER}:${CFG_PASS}" https://api.ipify.org 2>&1 || echo "__FAIL__ $?")"
-      fi
-      if [[ "$out" == *__FAIL__* ]]; then
-        chk_bad "${name} 代理测试失败：$(head -n1 <<<"$out")"
-      else
-        chk_ok "${name} 代理可用，出口 IP：${out}"
-      fi
+    local out host label hosts=()
+    while IFS= read -r host; do [[ -n "$host" ]] && hosts+=("$host"); done < <(config_line_ips)
+    (( ${#hosts[@]} > 0 )) || hosts=(127.0.0.1)
+    for host in "${hosts[@]}"; do
+      if [[ "$host" == 127.0.0.1 ]]; then label=""; else label="[线路 ${host}] "; fi
+      for name in SOCKS5 HTTP; do
+        if [[ $name == SOCKS5 ]]; then
+          p="${CFG_SOCKS:-}"; [[ -n "$p" ]] || continue
+          out="$(curl -sS --max-time 10 -x "socks5h://${host}:${p}" -U "${CFG_USER}:${CFG_PASS}" https://api.ipify.org 2>&1 || echo "__FAIL__ $?")"
+        else
+          p="${CFG_HTTP:-}"; [[ -n "$p" ]] || continue
+          out="$(curl -sS --max-time 10 -x "http://${host}:${p}" -U "${CFG_USER}:${CFG_PASS}" https://api.ipify.org 2>&1 || echo "__FAIL__ $?")"
+        fi
+        if [[ "$out" == *__FAIL__* ]]; then
+          chk_bad "${label}${name} 代理测试失败：$(head -n1 <<<"$out")"
+        else
+          chk_ok "${label}${name} 代理可用，出口 IP：${out}"
+        fi
+      done
     done
   fi
 
@@ -497,7 +538,7 @@ random_port() {
 change_ports() {
   require_root
   read_config || error "未找到配置文件 ${CONF_FILE}，请先安装"
-  local new_socks="${1:-}" new_http="${2:-}" p listen backup
+  local new_socks="${1:-}" new_http="${2:-}" p listen
   if [[ -z "$new_socks" && -z "$new_http" ]]; then
     echo "当前端口：SOCKS5=${CFG_SOCKS:-未启用}  HTTP=${CFG_HTTP:-未启用}"
     ask "新的 SOCKS5 端口（回车保持不变，r 随机，0 关闭）: " new_socks
@@ -528,13 +569,37 @@ change_ports() {
     return 0
   fi
 
+  # 保留多线路设置，只换端口
+  local lips=() lip
+  while IFS= read -r lip; do [[ -n "$lip" ]] && lips+=("$lip"); done < <(config_line_ips)
+  apply_listen "$new_socks" "$new_http" ${lips[@]+"${lips[@]}"}
+  info "端口已修改：SOCKS5=$( (( new_socks > 0 )) && echo "$new_socks" || echo 关闭)  HTTP=$( (( new_http > 0 )) && echo "$new_http" || echo 关闭)"
+  open_firewall
+  show_info
+  warn "云服务器请记得在安全组放行新端口，并同步修改客户端设置"
+}
+
+# apply_listen <SOCKS端口> <HTTP端口> [出口IP...]
+# 重写监听配置并重启。带出口 IP 时每个 IP 一条线路（入口 IP = 出口 IP）。
+# 启动失败自动恢复原配置。端口为 0 表示不启用。
+apply_listen() {
+  local s=$1 h=$2 backup rest ip
+  shift 2
   backup="${CONF_FILE}.bak.$(date +%Y%m%d%H%M%S)"
   cp -a "$CONF_FILE" "$backup"
-  local rest
   rest="$(grep -vE '^[[:space:]]*(proxy|socks)([[:space:]]|$)' "$CONF_FILE" || true)"
-  printf '%s\n' "$rest" >"$CONF_FILE"
-  if (( new_http  > 0 )); then echo "proxy -p${new_http}"  >>"$CONF_FILE"; fi
-  if (( new_socks > 0 )); then echo "socks -p${new_socks}" >>"$CONF_FILE"; fi
+  {
+    printf '%s\n' "$rest"
+    if (( $# == 0 )); then
+      if (( h > 0 )); then echo "proxy -p${h}"; fi
+      if (( s > 0 )); then echo "socks -p${s}"; fi
+    else
+      for ip in "$@"; do
+        if (( h > 0 )); then echo "proxy -p${h} -i${ip} -e${ip}"; fi
+        if (( s > 0 )); then echo "socks -p${s} -i${ip} -e${ip}"; fi
+      done
+    fi
+  } >"$CONF_FILE"
   chown root:"$RUN_USER" "$CONF_FILE"
   chmod 640 "$CONF_FILE"
 
@@ -544,12 +609,56 @@ change_ports() {
     journalctl -u 3proxy -n 10 --no-pager >&2 || true
     cp -a "$backup" "$CONF_FILE"
     systemctl restart 3proxy || true
-    error "使用新端口启动失败，已恢复原配置"
+    error "新配置启动失败，已恢复原配置"
   fi
-  info "端口已修改：SOCKS5=$( (( new_socks > 0 )) && echo "$new_socks" || echo 关闭)  HTTP=$( (( new_http > 0 )) && echo "$new_http" || echo 关闭)"
-  open_firewall
+}
+
+# ---------- 多线路 ----------
+# setup_lines        检测本机所有 IP，每个 IP 建一条线路
+# setup_lines off    恢复为单线路
+setup_lines() {
+  require_root
+  read_config || error "未找到配置文件 ${CONF_FILE}，请先安装"
+
+  if [[ "${1:-}" == "off" ]]; then
+    apply_listen "${CFG_SOCKS:-0}" "${CFG_HTTP:-0}"
+    info "已恢复为单线路"
+    show_info
+    return 0
+  fi
+
+  local ips=() sel=() ip pub ans="" n=0
+  while IFS= read -r ip; do [[ -n "$ip" ]] && ips+=("$ip"); done < <(local_ipv4s)
+  info "网卡上检测到 ${#ips[@]} 个 IPv4 地址，正在逐个测试出网..."
+  for ip in ${ips[@]+"${ips[@]}"}; do
+    pub="$(public_ip_of "$ip")"
+    if [[ -n "$pub" ]]; then
+      n=$((n + 1))
+      sel+=("$ip")
+      echo "  线路 ${n}：本机地址 ${ip}  →  出口公网 IP ${pub}"
+    else
+      echo "  跳过 ${ip}（无法通过该地址访问外网）"
+    fi
+  done
+
+  if (( ${#sel[@]} < 2 )); then
+    warn "可用的 IP 少于 2 个，无法建立多线路。"
+    echo "  服务商分配的额外 IP 需要先绑定到网卡上，脚本才能识别。"
+    echo "  请在服务商后台确认额外 IP 已分配，再按服务商文档把它们加到网卡配置中"
+    echo "  （Ubuntu 通常是 /etc/netplan/*.yaml，Debian 是 /etc/network/interfaces）。"
+    echo "  绑定后执行 ip -4 addr 应能看到所有 IP，然后重新运行此功能。"
+    return 0
+  fi
+
+  ask "为以上 ${#sel[@]} 个 IP 各建立一条线路（端口和账号不变）？[Y/n] " ans
+  if [[ "$ans" =~ ^[Nn]$ ]]; then
+    info "已取消"
+    return 0
+  fi
+  apply_listen "${CFG_SOCKS:-0}" "${CFG_HTTP:-0}" "${sel[@]}"
+  info "已建立 ${#sel[@]} 条线路"
   show_info
-  warn "云服务器请记得在安全组放行新端口，并同步修改客户端设置"
+  warn "云服务器请确认安全组对所有 IP 放行了代理端口"
 }
 
 service_ctl() {
@@ -613,24 +722,28 @@ menu() {
     echo "  2. 检查运行状态"
     echo "  3. 查看账号与连接信息"
     echo "  4. 修改端口"
-    echo "  5. 启动服务"
-    echo "  6. 停止服务"
-    echo "  7. 重启服务"
-    echo "  8. 查看日志"
-    echo "  9. 卸载 3proxy"
+    echo "  5. 多线路（每个 IP 一条线路）"
+    echo "  6. 恢复单线路"
+    echo "  7. 启动服务"
+    echo "  8. 停止服务"
+    echo "  9. 重启服务"
+    echo " 10. 查看日志"
+    echo " 11. 卸载 3proxy"
     echo "  0. 退出"
     echo "======================================="
-    ask "请输入选项 [0-9]: " choice
+    ask "请输入选项 [0-11]: " choice
     case "$choice" in
       1) menu_install ;;
       2) check_status ;;
       3) show_info ;;
       4) change_ports ;;
-      5) service_ctl start ;;
-      6) service_ctl stop ;;
-      7) service_ctl restart ;;
-      8) show_log ;;
-      9) uninstall ;;
+      5) setup_lines ;;
+      6) setup_lines off ;;
+      7) service_ctl start ;;
+      8) service_ctl stop ;;
+      9) service_ctl restart ;;
+      10) show_log ;;
+      11) uninstall ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项：${choice}" ;;
     esac
@@ -639,7 +752,8 @@ menu() {
 }
 
 usage() {
-  echo "用法: $0 [install|check|info|port|start|stop|restart|log|uninstall]"
+  echo "用法: $0 [install|check|info|port|lines|start|stop|restart|log|uninstall]"
+  echo "      $0 lines        # 每个 IP 一条线路；lines off 恢复单线路"
   echo "      $0 port <SOCKS5端口> <HTTP端口>   # 端口填 r 随机、0 关闭"
   echo "不带参数运行时进入交互式菜单"
 }
@@ -657,6 +771,7 @@ main() {
     check|status)    check_status; exit $(( CHECK_FAIL > 0 ? 1 : 0 )) ;;
     info)            show_info ;;
     port|ports)      change_ports "${2:-}" "${3:-}" ;;
+    lines)           setup_lines "${2:-}" ;;
     start|stop|restart) service_ctl "$cmd" ;;
     log|logs)        show_log ;;
     uninstall)       uninstall ;;
