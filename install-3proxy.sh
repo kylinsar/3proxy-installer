@@ -193,12 +193,30 @@ check_env() {
   fi
 }
 
+# 等待系统中其他 apt/dpkg 进程（如开机自动更新）结束，避免 "Could not get lock"
+wait_for_apt() {
+  local waited=0
+  while pgrep -x apt-get >/dev/null || pgrep -x apt >/dev/null || pgrep -x dpkg >/dev/null \
+        || pgrep -f '/usr/bin/unattended-upgrade( |$)' >/dev/null; do
+    if (( waited == 0 )); then
+      info "系统正在运行其他 apt 任务（通常是开机自动更新），等待其完成，最多 15 分钟..."
+    fi
+    if (( waited >= 900 )); then
+      error "等待 apt 超时。可用 ps -ef | grep -E 'apt|dpkg' 查看占用进程，结束后重新运行脚本"
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  if (( waited > 0 )); then info "apt 已空闲，继续安装"; fi
+}
+
 install_deps() {
   info "安装编译依赖..."
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    apt-get install -y build-essential curl ca-certificates tar libssl-dev
+    wait_for_apt
+    apt-get -o DPkg::Lock::Timeout=600 update -y
+    apt-get -o DPkg::Lock::Timeout=600 install -y build-essential curl ca-certificates tar libssl-dev
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y gcc make curl ca-certificates tar openssl-devel
   elif command -v yum >/dev/null 2>&1; then
