@@ -15,6 +15,7 @@
 #   port [S] [H] 修改端口：S=SOCKS5 端口，H=HTTP 端口（r 随机，0 关闭，不填则交互询问）
 #   lines       多线路：本机每个 IP 一条线路，连接哪个 IP 就从哪个 IP 出去
 #   lines off   恢复单线路
+#   addip <IP...> 绑定服务商分配的额外 IP（支持 1.2.3.10-20 范围），开机自动绑定
 #   start | stop | restart
 #   log         查看日志
 #   uninstall   卸载
@@ -49,6 +50,9 @@ CONF_FILE="${CONF_DIR}/3proxy.cfg"
 VERSION_FILE="${CONF_DIR}/.version"
 LOG_DIR="/var/log/3proxy"
 SERVICE_FILE="/etc/systemd/system/3proxy.service"
+EXTRA_IPS_FILE="${CONF_DIR}/extra-ips"          # 每行：IP 网卡
+EXTRA_IPS_BIN="/usr/local/sbin/3proxy-extra-ips"
+EXTRA_IPS_UNIT="/etc/systemd/system/3proxy-extra-ips.service"
 RUN_USER="3proxy"
 
 # ---------- 输出工具 ----------
@@ -613,6 +617,117 @@ apply_listen() {
   fi
 }
 
+# ---------- 绑定额外 IP ----------
+valid_ipv4() {
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local i
+  for i in 1 2 3 4; do (( 10#${BASH_REMATCH[$i]} <= 255 )) || return 1; done
+}
+
+# 写入开机自动绑定服务（不修改系统网络配置，出错也不会导致断网）
+persist_extra_ips() {
+  local nic=$1 ip
+  shift
+  mkdir -p "$CONF_DIR"
+  touch "$EXTRA_IPS_FILE"
+  for ip in "$@"; do
+    if ! grep -qE "^${ip//./\\.}[[:space:]]" "$EXTRA_IPS_FILE"; then
+      echo "${ip} ${nic}" >>"$EXTRA_IPS_FILE"
+    fi
+  done
+
+  cat >"$EXTRA_IPS_BIN" <<'EOF'
+#!/bin/sh
+# 由 install-3proxy.sh 生成：开机时把额外 IP 绑定到网卡
+LIST=/etc/3proxy/extra-ips
+[ -f "$LIST" ] || exit 0
+while read -r addr nic; do
+  [ -n "$addr" ] && [ -n "$nic" ] || continue
+  ip addr add "$addr/32" dev "$nic" 2>/dev/null || true
+done < "$LIST"
+exit 0
+EOF
+  chmod 755 "$EXTRA_IPS_BIN"
+
+  cat >"$EXTRA_IPS_UNIT" <<EOF
+[Unit]
+Description=Bind extra IPv4 addresses for 3proxy
+After=network-online.target
+Wants=network-online.target
+Before=3proxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${EXTRA_IPS_BIN}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable 3proxy-extra-ips >/dev/null 2>&1
+}
+
+# add_ips [IP...]：逐个绑定并测试，可用的永久保存，然后建立多线路
+# 支持空格或逗号分隔，以及 70.240.41.80-90 这样的末段范围
+add_ips() {
+  require_root
+  local input="$*" tok base a b i ip nic cur pub ans=""
+  local ips=() ok=()
+  if [[ -z "$input" ]]; then
+    echo "请输入服务商分配的额外 IP（空格或逗号分隔，支持 70.240.41.80-90 这样的范围）"
+    ask "> " input
+  fi
+  input="${input//,/ }"
+  [[ -n "${input// /}" ]] || error "没有输入 IP"
+
+  for tok in $input; do
+    if [[ "$tok" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\.([0-9]{1,3})-([0-9]{1,3})$ ]]; then
+      base="${BASH_REMATCH[1]}"; a=$((10#${BASH_REMATCH[2]})); b=$((10#${BASH_REMATCH[3]}))
+      (( a <= b && b <= 255 )) && valid_ipv4 "${base}.${a}" || error "范围无效：$tok"
+      for (( i = a; i <= b; i++ )); do ips+=("${base}.${i}"); done
+    elif valid_ipv4 "$tok"; then
+      ips+=("$tok")
+    else
+      error "IP 格式无效：$tok"
+    fi
+  done
+  (( ${#ips[@]} <= 256 )) || error "一次最多添加 256 个 IP"
+
+  nic="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  [[ -n "$nic" ]] || error "无法检测默认网卡"
+  cur="$(ip -4 -o addr show 2>/dev/null | awk '{split($4, x, "/"); print x[1]}')"
+
+  info "使用网卡 ${nic}，逐个测试 ${#ips[@]} 个 IP（每个最多约 6 秒）..."
+  for ip in "${ips[@]}"; do
+    if grep -qxF "$ip" <<<"$cur"; then
+      echo "  - ${ip} 已在网卡上，跳过"
+      continue
+    fi
+    ip addr add "${ip}/32" dev "$nic"
+    pub="$(public_ip_of "$ip")"
+    if [[ -n "$pub" ]]; then
+      ok+=("$ip")
+      echo -e "  \033[32m✓\033[0m ${ip} 可用（出口 ${pub}）"
+    else
+      ip addr del "${ip}/32" dev "$nic" 2>/dev/null || true
+      echo -e "  \033[31m✗\033[0m ${ip} 不可用，已撤销（该 IP 可能未分配给这台 VPS）"
+    fi
+  done
+
+  if (( ${#ok[@]} == 0 )); then
+    warn "没有新增可用 IP。请在服务商后台确认这些 IP 已分配给本机（有的需要重启 VPS 才生效）"
+    return 0
+  fi
+  persist_extra_ips "$nic" "${ok[@]}"
+  info "已绑定 ${#ok[@]} 个 IP，并设为开机自动绑定"
+
+  if [[ -f "$CONF_FILE" ]]; then
+    ask "现在为所有 IP 建立多线路？[Y/n] " ans
+    if [[ ! "$ans" =~ ^[Nn]$ ]]; then setup_lines; fi
+  fi
+}
+
 # ---------- 多线路 ----------
 # setup_lines        检测本机所有 IP，每个 IP 建一条线路
 # setup_lines off    恢复为单线路
@@ -644,9 +759,7 @@ setup_lines() {
   if (( ${#sel[@]} < 2 )); then
     warn "可用的 IP 少于 2 个，无法建立多线路。"
     echo "  服务商分配的额外 IP 需要先绑定到网卡上，脚本才能识别。"
-    echo "  请在服务商后台确认额外 IP 已分配，再按服务商文档把它们加到网卡配置中"
-    echo "  （Ubuntu 通常是 /etc/netplan/*.yaml，Debian 是 /etc/network/interfaces）。"
-    echo "  绑定后执行 ip -4 addr 应能看到所有 IP，然后重新运行此功能。"
+    echo "  请使用菜单「绑定额外 IP」，或执行：bash install-3proxy.sh addip <IP...>"
     return 0
   fi
 
@@ -686,7 +799,8 @@ uninstall() {
   fi
   info "卸载 3proxy..."
   systemctl disable --now 3proxy 2>/dev/null || true
-  rm -f "$SERVICE_FILE" "$BIN_PATH"
+  systemctl disable 3proxy-extra-ips 2>/dev/null || true
+  rm -f "$SERVICE_FILE" "$BIN_PATH" "$EXTRA_IPS_UNIT" "$EXTRA_IPS_BIN"
   systemctl daemon-reload 2>/dev/null || true
   ask "是否同时删除配置 ${CONF_DIR} 和日志 ${LOG_DIR}？[y/N] " ans
   if [[ "$ans" =~ ^[Yy]$ ]]; then
@@ -722,28 +836,30 @@ menu() {
     echo "  2. 检查运行状态"
     echo "  3. 查看账号与连接信息"
     echo "  4. 修改端口"
-    echo "  5. 多线路（每个 IP 一条线路）"
-    echo "  6. 恢复单线路"
-    echo "  7. 启动服务"
-    echo "  8. 停止服务"
-    echo "  9. 重启服务"
-    echo " 10. 查看日志"
-    echo " 11. 卸载 3proxy"
+    echo "  5. 绑定额外 IP"
+    echo "  6. 多线路（每个 IP 一条线路）"
+    echo "  7. 恢复单线路"
+    echo "  8. 启动服务"
+    echo "  9. 停止服务"
+    echo " 10. 重启服务"
+    echo " 11. 查看日志"
+    echo " 12. 卸载 3proxy"
     echo "  0. 退出"
     echo "======================================="
-    ask "请输入选项 [0-11]: " choice
+    ask "请输入选项 [0-12]: " choice
     case "$choice" in
       1) menu_install ;;
       2) check_status ;;
       3) show_info ;;
       4) change_ports ;;
-      5) setup_lines ;;
-      6) setup_lines off ;;
-      7) service_ctl start ;;
-      8) service_ctl stop ;;
-      9) service_ctl restart ;;
-      10) show_log ;;
-      11) uninstall ;;
+      5) add_ips ;;
+      6) setup_lines ;;
+      7) setup_lines off ;;
+      8) service_ctl start ;;
+      9) service_ctl stop ;;
+      10) service_ctl restart ;;
+      11) show_log ;;
+      12) uninstall ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项：${choice}" ;;
     esac
@@ -754,6 +870,7 @@ menu() {
 usage() {
   echo "用法: $0 [install|check|info|port|lines|start|stop|restart|log|uninstall]"
   echo "      $0 lines        # 每个 IP 一条线路；lines off 恢复单线路"
+  echo "      $0 addip 1.2.3.4 1.2.3.10-20   # 绑定额外 IP 并建立多线路"
   echo "      $0 port <SOCKS5端口> <HTTP端口>   # 端口填 r 随机、0 关闭"
   echo "不带参数运行时进入交互式菜单"
 }
@@ -772,6 +889,7 @@ main() {
     info)            show_info ;;
     port|ports)      change_ports "${2:-}" "${3:-}" ;;
     lines)           setup_lines "${2:-}" ;;
+    addip)           shift; add_ips "$@" ;;
     start|stop|restart) service_ctl "$cmd" ;;
     log|logs)        show_log ;;
     uninstall)       uninstall ;;
