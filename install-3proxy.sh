@@ -735,6 +735,54 @@ valid_ipv4() {
   for i in 1 2 3 4; do (( 10#${BASH_REMATCH[$i]} <= 255 )) || return 1; done
 }
 
+# 确保有 iputils 版 arping（检测 IP 冲突、通知网关用）；装不上返回 1，相关步骤跳过
+ensure_arping() {
+  [[ "$(arping -V 2>&1 || true)" == *iputils* ]] && return 0
+  command -v arping >/dev/null 2>&1 && return 1   # 其他实现的 arping，参数不兼容
+  if command -v apt-get >/dev/null 2>&1; then
+    wait_for_apt
+    apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y iputils-arping >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y iputils >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y iputils >/dev/null 2>&1 || true
+  fi
+  [[ "$(arping -V 2>&1 || true)" == *iputils* ]]
+}
+
+# 绑定前做重复地址检测：如果局域网里有别的机器在用这个 IP，输出它的 MAC
+# （网关自己代答的回复不算冲突）
+ip_owner_mac() {
+  local ip=$1 nic=$2 gwmac=$3 out mac
+  out="$(arping -D -c 2 -w 3 -I "$nic" "$ip" 2>/dev/null || true)"
+  mac="$(grep -oiE '\[[0-9a-f]{2}(:[0-9a-f]{2}){5}\]' <<<"$out" | head -n1 | tr -d '[]' | tr 'A-F' 'a-f' || true)"
+  if [[ -n "$mac" && "$mac" != "$gwmac" ]]; then echo "$mac"; fi
+  return 0
+}
+
+# 绑定后主动通知网关「这个 IP 现在在我这」，刷新它可能残留的旧 ARP 记录
+announce_ip() {
+  local ip=$1 nic=$2 gw=$3 have_arping=$4
+  if (( have_arping )); then
+    arping -U -c 2 -I "$nic" -s "$ip" "$ip" >/dev/null 2>&1 || true
+    if [[ -n "$gw" ]]; then arping -c 2 -w 3 -I "$nic" -s "$ip" "$gw" >/dev/null 2>&1 || true; fi
+  fi
+  if [[ -n "$gw" ]]; then ping -c 2 -W 1 -I "$ip" "$gw" >/dev/null 2>&1 || true; fi
+  return 0
+}
+
+# 用指定源 IP 访问外网，换 3 个检测站各试一次；成功时输出公网出口 IP
+probe_egress() {
+  local ip=$1 url pub first=1
+  for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+    if (( ! first )); then sleep 2; fi
+    first=0
+    pub="$(curl -4 -fsS --max-time 8 --interface "$ip" "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if valid_ipv4 "$pub"; then echo "$pub"; return 0; fi
+  done
+  return 0
+}
+
 # 写入开机自动绑定服务（不修改系统网络配置，出错也不会导致断网）
 persist_extra_ips() {
   local nic=$1 ip
@@ -752,9 +800,15 @@ persist_extra_ips() {
 # 由 install-3proxy.sh 生成：开机时把额外 IP 绑定到网卡
 LIST=/etc/3proxy/extra-ips
 [ -f "$LIST" ] || exit 0
+GW=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
 while read -r addr nic; do
   [ -n "$addr" ] && [ -n "$nic" ] || continue
   ip addr add "$addr/32" dev "$nic" 2>/dev/null || true
+  # 通知网关刷新 ARP 记录，避免重启后新 IP 不通
+  if command -v arping >/dev/null 2>&1; then
+    arping -U -c 2 -I "$nic" -s "$addr" "$addr" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$GW" ]; then ping -c 1 -W 1 -I "$addr" "$GW" >/dev/null 2>&1 || true; fi
 done < "$LIST"
 exit 0
 EOF
@@ -783,8 +837,8 @@ EOF
 # 支持空格或逗号分隔，以及 70.240.41.80-90 这样的末段范围
 add_ips() {
   require_root
-  local input="$*" tok base a b i ip nic cur pub ans=""
-  local ips=() ok=()
+  local input="$*" tok base a b i ip nic cur pub ans="" gw="" gwmac="" have_arping owner
+  local ips=() ok=() bad=()
   if [[ -z "$input" ]]; then
     echo "请输入服务商分配的额外 IP（空格或逗号分隔，支持 70.240.41.80-90 这样的范围）"
     ask "> " input
@@ -809,25 +863,61 @@ add_ips() {
   [[ -n "$nic" ]] || error "无法检测默认网卡"
   cur="$(ip -4 -o addr show 2>/dev/null | awk '{split($4, x, "/"); print x[1]}')"
 
-  info "使用网卡 ${nic}，逐个测试 ${#ips[@]} 个 IP（每个最多约 6 秒）..."
+  gw="$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+  have_arping=0
+  if ensure_arping; then
+    have_arping=1
+  else
+    warn "未能安装 arping，将跳过 IP 冲突检测"
+  fi
+  if [[ -n "$gw" ]]; then
+    ping -c 1 -W 1 "$gw" >/dev/null 2>&1 || true
+    gwmac="$(ip neigh show "$gw" dev "$nic" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')"
+  fi
+
+  info "使用网卡 ${nic}，逐个测试 ${#ips[@]} 个 IP（可用的几秒完成，不可用的最多约 40 秒）..."
   for ip in "${ips[@]}"; do
     if grep -qxF "$ip" <<<"$cur"; then
       echo "  - ${ip} 已在网卡上，跳过"
       continue
     fi
+    if (( have_arping )); then
+      owner="$(ip_owner_mac "$ip" "$nic" "$gwmac")"
+      if [[ -n "$owner" ]]; then
+        bad+=("${ip}|conflict")
+        echo -e "  \033[31m✗\033[0m ${ip} 正被另一台设备（MAC ${owner}）使用，未绑定"
+        continue
+      fi
+    fi
     ip addr add "${ip}/32" dev "$nic"
-    pub="$(public_ip_of "$ip")"
+    announce_ip "$ip" "$nic" "$gw" "$have_arping"
+    pub="$(probe_egress "$ip")"
     if [[ -n "$pub" ]]; then
       ok+=("$ip")
       echo -e "  \033[32m✓\033[0m ${ip} 可用（出口 ${pub}）"
     else
       ip addr del "${ip}/32" dev "$nic" 2>/dev/null || true
-      echo -e "  \033[31m✗\033[0m ${ip} 不可用，已撤销（该 IP 可能未分配给这台 VPS）"
+      bad+=("${ip}|noroute")
+      echo -e "  \033[31m✗\033[0m ${ip} 无法出网，已撤销"
     fi
   done
 
+  if (( ${#bad[@]} > 0 )); then
+    echo
+    warn "以下 IP 没有绑定成功："
+    for i in "${bad[@]}"; do
+      if [[ "${i#*|}" == conflict ]]; then
+        echo "  ${i%%|*}：局域网里已有别的机器在用它。请让服务商确认这个 IP 是否真的只分给了你，或者换一个。"
+      else
+        echo "  ${i%%|*}：已通知网关并重试 3 次，仍然不通。通常是服务商还没开通这个 IP 的路由。"
+        echo "      先在服务商面板里重启一次 VPS（很多服务商重启时才下发新 IP），再执行 addip 重试；"
+        echo "      还不行就发工单：「${i%%|*} 已分配给本机，但从该 IP 无法出站」。"
+      fi
+    done
+  fi
+
   if (( ${#ok[@]} == 0 )); then
-    warn "没有新增可用 IP。请在服务商后台确认这些 IP 已分配给本机（有的需要重启 VPS 才生效）"
+    warn "没有新增可用 IP"
     return 0
   fi
   persist_extra_ips "$nic" "${ok[@]}"
