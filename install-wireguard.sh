@@ -116,11 +116,33 @@ wait_for_apt() {
   if (( waited > 0 )); then info "apt 已空闲，继续安装"; fi
 }
 
+# Ubuntu 官方源不可达时（部分机房线路到 Canonical 不通），自动切换到 kernel.org 镜像
+ensure_apt_mirror() {
+  grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  local files=() f
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+    if [[ -f "$f" ]] && grep -qE '(archive|security)\.ubuntu\.com' "$f"; then files+=("$f"); fi
+  done
+  (( ${#files[@]} > 0 )) || return 0
+  if curl -4 -m 8 -fsSI http://archive.ubuntu.com/ubuntu/ >/dev/null 2>&1; then return 0; fi
+
+  warn "无法访问 Ubuntu 官方软件源 archive.ubuntu.com"
+  curl -4 -m 8 -fsSI http://mirrors.edge.kernel.org/ubuntu/ >/dev/null 2>&1 \
+    || error "官方源和备用镜像 mirrors.edge.kernel.org 都无法访问，请检查服务器网络"
+  for f in "${files[@]}"; do
+    cp -a "$f" "${f}.bak.$(date +%Y%m%d%H%M%S)"
+    sed -i -E 's#https?://([a-z]+\.)?(archive|security)\.ubuntu\.com/ubuntu/?#http://mirrors.edge.kernel.org/ubuntu/#g' "$f"
+  done
+  info "已切换到镜像 mirrors.edge.kernel.org（原配置已备份为 .bak 文件）"
+}
+
 install_pkgs() {
   info "安装 WireGuard 及依赖..."
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     wait_for_apt
+    ensure_apt_mirror
     apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true update -y
     apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y wireguard-tools iptables curl iproute2
     apt-get -o DPkg::Lock::Timeout=600 -o Acquire::ForceIPv4=true install -y qrencode || warn "qrencode 安装失败，将无法显示二维码"
