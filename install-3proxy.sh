@@ -55,6 +55,7 @@ SERVICE_FILE="/etc/systemd/system/3proxy.service"
 EXTRA_IPS_FILE="${CONF_DIR}/extra-ips"          # 每行：IP 网卡
 EXTRA_IPS_BIN="/usr/local/sbin/3proxy-extra-ips"
 EXTRA_IPS_UNIT="/etc/systemd/system/3proxy-extra-ips.service"
+EXTRA_IPS_TIMER="/etc/systemd/system/3proxy-extra-ips.timer"
 RUN_USER="3proxy"
 
 # ---------- 输出工具 ----------
@@ -531,7 +532,24 @@ check_status() {
     fi
   done <<<"$ents"
 
-  # 5. 本机代理连通性（多线路时逐条测试）
+  # 5. 多线路的出口 IP 是否还在网卡上
+  local have_ips missing=() ip
+  have_ips="$(local_ipv4s)"
+  while read -r t pt in out; do
+    [[ -n "$t" && "$out" != - ]] || continue
+    grep -qxF "$out" <<<"$have_ips" && continue
+    [[ " ${missing[*]-} " == *" $out "* ]] || missing+=("$out")
+  done <<<"$ents"
+  for ip in ${missing[@]+"${missing[@]}"}; do
+    chk_bad "出口 IP ${ip} 不在网卡上（可能被系统网络服务清掉了），对应线路无法出网"
+  done
+  if (( ${#missing[@]} > 0 )); then
+    echo "      修复：执行 addip ${missing[*]}，会重新绑定，并启用每 30 秒自动补回"
+  elif [[ -s "$EXTRA_IPS_FILE" ]] && ! systemctl is-active --quiet 3proxy-extra-ips.timer 2>/dev/null; then
+    chk_warn "额外 IP 只在开机时绑定，被系统清掉后不会自动补回（执行 addip 任一已有 IP 即可升级）"
+  fi
+
+  # 6. 本机代理连通性（多线路时逐条测试）
   if [[ -n "${CFG_USER:-}" ]]; then
     local host label scheme res
     while read -r t pt in out; do
@@ -548,7 +566,7 @@ check_status() {
     done <<<"$ents"
   fi
 
-  # 6. 防火墙
+  # 7. 防火墙
   local fw p ports=()
   for p in $(listen_ports); do ports+=("$p"); done
   fw="$(ufw status 2>/dev/null || true)"
@@ -572,7 +590,7 @@ check_status() {
     chk_ok "系统防火墙未启用（云服务器请确认安全组已放行端口 ${ports[*]:-}）"
   fi
 
-  # 7. 日志
+  # 8. 日志
   local latest
   latest="$(ls -t "${LOG_DIR}"/3proxy.log* 2>/dev/null | head -n1 || true)"
   if [[ -n "$latest" ]]; then
@@ -783,7 +801,8 @@ probe_egress() {
   return 0
 }
 
-# 写入开机自动绑定服务（不修改系统网络配置，出错也不会导致断网）
+# 写入自动绑定服务：开机绑定一次，之后每 30 秒检查，被系统清掉的 IP 自动补回
+# （不修改系统网络配置，出错也不会导致断网）
 persist_extra_ips() {
   local nic=$1 ip
   shift
@@ -797,18 +816,23 @@ persist_extra_ips() {
 
   cat >"$EXTRA_IPS_BIN" <<'EOF'
 #!/bin/sh
-# 由 install-3proxy.sh 生成：开机时把额外 IP 绑定到网卡
+# 由 install-3proxy.sh 生成：把额外 IP 绑定到网卡。
+# 开机时运行，之后由定时器每 30 秒运行一次：系统网络服务重启或更新时
+# 可能清掉不在其配置里的 IP，这里发现缺了就补回。
 LIST=/etc/3proxy/extra-ips
 [ -f "$LIST" ] || exit 0
 GW=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
 while read -r addr nic; do
   [ -n "$addr" ] && [ -n "$nic" ] || continue
-  ip addr add "$addr/32" dev "$nic" 2>/dev/null || true
-  # 通知网关刷新 ARP 记录，避免重启后新 IP 不通
-  if command -v arping >/dev/null 2>&1; then
-    arping -U -c 2 -I "$nic" -s "$addr" "$addr" >/dev/null 2>&1 || true
+  # 已在网卡上时 ip addr add 会失败，什么也不做
+  if ip addr add "$addr/32" dev "$nic" 2>/dev/null; then
+    logger -t 3proxy-extra-ips "已重新绑定 $addr 到 $nic" 2>/dev/null || true
+    # 通知网关刷新 ARP 记录，避免新绑上的 IP 不通
+    if command -v arping >/dev/null 2>&1; then
+      arping -U -c 2 -I "$nic" -s "$addr" "$addr" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$GW" ]; then ping -c 1 -W 1 -I "$addr" "$GW" >/dev/null 2>&1 || true; fi
   fi
-  if [ -n "$GW" ]; then ping -c 1 -W 1 -I "$addr" "$GW" >/dev/null 2>&1 || true; fi
 done < "$LIST"
 exit 0
 EOF
@@ -823,14 +847,29 @@ Before=3proxy.service
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
 ExecStart=${EXTRA_IPS_BIN}
 
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  cat >"$EXTRA_IPS_TIMER" <<EOF
+[Unit]
+Description=Re-bind extra IPv4 addresses for 3proxy if they disappear
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
   systemctl daemon-reload
-  systemctl enable 3proxy-extra-ips >/dev/null 2>&1
+  systemctl enable 3proxy-extra-ips.service >/dev/null 2>&1
+  systemctl enable --now 3proxy-extra-ips.timer >/dev/null 2>&1
+  # 立即补绑一次：此前被清掉的 IP 马上恢复
+  systemctl start 3proxy-extra-ips.service >/dev/null 2>&1 || true
 }
 
 # add_ips [IP...]：逐个绑定并测试，可用的永久保存，然后建立多线路
@@ -917,11 +956,17 @@ add_ips() {
   fi
 
   if (( ${#ok[@]} == 0 )); then
-    warn "没有新增可用 IP"
+    if [[ -s "$EXTRA_IPS_FILE" ]]; then
+      # 已有额外 IP 时刷新自动绑定服务（旧版本只在开机时绑定一次）
+      persist_extra_ips "$nic"
+      info "没有新增 IP；已更新自动绑定服务（每 30 秒检查一次，掉了自动补回）"
+    else
+      warn "没有新增可用 IP"
+    fi
     return 0
   fi
   persist_extra_ips "$nic" "${ok[@]}"
-  info "已绑定 ${#ok[@]} 个 IP，并设为开机自动绑定"
+  info "已绑定 ${#ok[@]} 个 IP，并设为自动绑定（开机时绑定，之后每 30 秒检查一次，掉了自动补回）"
 
   if [[ -f "$CONF_FILE" ]]; then
     ask "现在为所有 IP 建立多线路？[Y/n] " ans
@@ -1028,8 +1073,9 @@ uninstall() {
   fi
   info "卸载 3proxy..."
   systemctl disable --now 3proxy 2>/dev/null || true
+  systemctl disable --now 3proxy-extra-ips.timer 2>/dev/null || true
   systemctl disable 3proxy-extra-ips 2>/dev/null || true
-  rm -f "$SERVICE_FILE" "$BIN_PATH" "$EXTRA_IPS_UNIT" "$EXTRA_IPS_BIN"
+  rm -f "$SERVICE_FILE" "$BIN_PATH" "$EXTRA_IPS_UNIT" "$EXTRA_IPS_TIMER" "$EXTRA_IPS_BIN"
   systemctl daemon-reload 2>/dev/null || true
   ask "是否同时删除配置 ${CONF_DIR} 和日志 ${LOG_DIR}？[y/N] " ans
   if [[ "$ans" =~ ^[Yy]$ ]]; then
