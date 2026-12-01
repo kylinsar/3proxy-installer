@@ -540,6 +540,20 @@ check_status() {
     grep -qxF "$out" <<<"$have_ips" && continue
     [[ " ${missing[*]-} " == *" $out "* ]] || missing+=("$out")
   done <<<"$ents"
+  # 记录过的额外 IP 掉了：直接补绑，再看还缺哪些
+  if (( ${#missing[@]} > 0 )) && [[ $EUID -eq 0 && -x "$EXTRA_IPS_BIN" && -s "$EXTRA_IPS_FILE" ]]; then
+    "$EXTRA_IPS_BIN" >/dev/null 2>&1 || true
+    have_ips="$(local_ipv4s)"
+    local still=()
+    for ip in "${missing[@]}"; do
+      if grep -qxF "$ip" <<<"$have_ips"; then
+        chk_warn "出口 IP ${ip} 曾从网卡上掉了，已自动重新绑定"
+      else
+        still+=("$ip")
+      fi
+    done
+    missing=(${still[@]+"${still[@]}"})
+  fi
   for ip in ${missing[@]+"${missing[@]}"}; do
     chk_bad "出口 IP ${ip} 不在网卡上（可能被系统网络服务清掉了），对应线路无法出网"
   done
@@ -872,6 +886,15 @@ EOF
   systemctl start 3proxy-extra-ips.service >/dev/null 2>&1 || true
 }
 
+# 已记录额外 IP、但自动补绑定时器还没装（旧版本只在开机时绑定一次）时，自动装上，
+# 并立即把掉了的 IP 补回来。脚本每次以 root 运行菜单 / 检查等命令时都会调用。
+upgrade_extra_ips() {
+  [[ $EUID -eq 0 && -s "$EXTRA_IPS_FILE" && ! -f "$EXTRA_IPS_TIMER" ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  persist_extra_ips "$(awk 'NF >= 2 { print $2; exit }' "$EXTRA_IPS_FILE")"
+  info "已启用额外 IP 自动补绑（$(awk 'NF >= 2' "$EXTRA_IPS_FILE" | wc -l | tr -d ' ') 个 IP，每 30 秒检查一次，掉了自动补回）"
+}
+
 # add_ips [IP...]：逐个绑定并测试，可用的永久保存，然后建立多线路
 # 支持空格或逗号分隔，以及 70.240.41.80-90 这样的末段范围
 add_ips() {
@@ -1156,6 +1179,10 @@ main() {
     # 无终端（如自动化环境）时保持旧行为：直接安装
     if [[ $HAS_TTY == 1 ]]; then cmd="menu"; else cmd="install"; fi
   fi
+
+  case "$cmd" in
+    menu|check|status|info|port|ports|lines|start|restart) upgrade_extra_ips ;;
+  esac
 
   case "$cmd" in
     menu)            menu ;;
