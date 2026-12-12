@@ -411,6 +411,18 @@ do_install() {
   show_info
 }
 
+# 全自动安装：等同于在「安装 / 重装」里每一步都直接回车
+#   新装：用户名 proxyuser、随机密码、SOCKS5 和 HTTP 各一个随机端口
+#   已装过：保留原有账号、端口和线路，只重新编译程序、更新服务
+auto_install() {
+  if [[ -f "$CONF_FILE" ]]; then
+    info "检测到已有配置，将保留原有账号、端口和线路"
+  else
+    info "全部使用默认设置：用户名 ${PROXY_USER}，随机密码，SOCKS5 和 HTTP 各一个随机端口"
+  fi
+  do_install
+}
+
 # 菜单中的安装：交互式询问参数
 menu_install() {
   local v=""
@@ -1130,34 +1142,36 @@ menu() {
     echo "=========== 3proxy 管理菜单 ==========="
     echo -e " 当前状态：$(status_text)"
     echo "---------------------------------------"
-    echo "  1. 安装 / 重装 3proxy"
-    echo "  2. 检查运行状态"
-    echo "  3. 查看账号与连接信息"
-    echo "  4. 修改端口"
-    echo "  5. 绑定额外 IP"
-    echo "  6. 多线路（每个 IP 一条线路，可按端口或按 IP 区分）"
-    echo "  7. 恢复单线路"
-    echo "  8. 启动服务"
-    echo "  9. 停止服务"
-    echo " 10. 重启服务"
-    echo " 11. 查看日志"
-    echo " 12. 卸载 3proxy"
+    echo "  1. 安装 / 重装 3proxy（逐项设置）"
+    echo "  2. 全自动安装（全部默认，不用回答问题）"
+    echo "  3. 检查运行状态"
+    echo "  4. 查看账号与连接信息"
+    echo "  5. 修改端口"
+    echo "  6. 绑定额外 IP"
+    echo "  7. 多线路（每个 IP 一条线路，可按端口或按 IP 区分）"
+    echo "  8. 恢复单线路"
+    echo "  9. 启动服务"
+    echo " 10. 停止服务"
+    echo " 11. 重启服务"
+    echo " 12. 查看日志"
+    echo " 13. 卸载 3proxy"
     echo "  0. 退出"
     echo "======================================="
-    ask "请输入选项 [0-12]: " choice
+    ask "请输入选项 [0-13]: " choice
     case "$choice" in
       1) menu_install ;;
-      2) check_status ;;
-      3) show_info ;;
-      4) change_ports ;;
-      5) add_ips ;;
-      6) setup_lines ;;
-      7) setup_lines off ;;
-      8) service_ctl start ;;
-      9) service_ctl stop ;;
-      10) service_ctl restart ;;
-      11) show_log ;;
-      12) uninstall ;;
+      2) auto_install ;;
+      3) check_status ;;
+      4) show_info ;;
+      5) change_ports ;;
+      6) add_ips ;;
+      7) setup_lines ;;
+      8) setup_lines off ;;
+      9) service_ctl start ;;
+      10) service_ctl stop ;;
+      11) service_ctl restart ;;
+      12) show_log ;;
+      13) uninstall ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项：${choice}" ;;
     esac
