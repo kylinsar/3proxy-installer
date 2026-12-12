@@ -9,7 +9,13 @@
 #   bash install-3proxy.sh <命令>       # 直接执行某个命令
 #
 # 命令：
-#   install     安装 / 重装
+#   install [参数]  安装 / 重装（不带参数时全部默认）
+#               -u, --user USER     代理用户名（默认 proxyuser）
+#               -p, --pass PASS     代理密码（默认随机 16 位）
+#               -s, --socks PORT    SOCKS5 端口（默认随机，0 不启用）
+#               -H, --http PORT     HTTP 端口（默认随机，0 不启用）
+#               -v, --version VER   3proxy 版本（默认最新）
+#               -f, --force         已安装过时，用新参数覆盖原有账号和端口
 #   check       检查运行状态（有异常时退出码为 1）
 #   info        查看账号与连接信息
 #   port [S] [H] 修改端口：S=SOCKS5 端口，H=HTTP 端口（r 随机，0 关闭，不填则交互询问）
@@ -25,8 +31,9 @@
 # 通过 curl 管道运行时，用 "bash -s <命令>" 传命令，例如：
 #   curl -fsSL <脚本链接> | bash              # 菜单
 #   curl -fsSL <脚本链接> | bash -s check     # 直接检查
+#   curl -fsSL <脚本链接> | bash -s install -u myuser -p mypass -s 23456 -H 34567
 #
-# 安装参数可通过环境变量指定（均为可选）：
+# 安装参数也可通过环境变量指定（均为可选，命令行参数优先）：
 #   VERSION=0.9.4          3proxy 版本，默认自动获取 GitHub 最新 release
 #   PROXY_USER=myuser      代理用户名，默认 proxyuser
 #   PROXY_PASS=secret      代理密码，默认随机生成 16 位
@@ -1179,8 +1186,40 @@ menu() {
   done
 }
 
+# 解析 install 的命令行参数（支持 --user x 和 --user=x 两种写法）
+parse_install_args() {
+  local given=0 opt
+  while (( $# > 0 )); do
+    if [[ "$1" == --*=* ]]; then
+      opt="$1"; shift
+      set -- "${opt%%=*}" "${opt#*=}" "$@"
+    fi
+    case "$1" in
+      -f|--force) FORCE_CONFIG=1; shift; continue ;;
+      -h|--help)  usage; exit 0 ;;
+      -u|--user|-p|--pass|--password|-s|--socks|--socks-port|-H|--http|--http-port|-v|--version)
+        (( $# >= 2 )) || error "参数 $1 需要一个值" ;;
+      *) error "未知参数：$1（查看用法：bash install-3proxy.sh help）" ;;
+    esac
+    case "$1" in
+      -u|--user)                PROXY_USER="$2"; given=1 ;;
+      -p|--pass|--password)     PROXY_PASS="$2"; given=1 ;;
+      -s|--socks|--socks-port)  SOCKS_PORT="$2"; given=1 ;;
+      -H|--http|--http-port)    HTTP_PORT="$2";  given=1 ;;
+      -v|--version)             VERSION="$2" ;;
+    esac
+    shift 2
+  done
+  # 已安装过又传了账号/端口：不加 --force 就停下，避免以为改了其实没改，或者误覆盖多线路配置
+  if (( given )) && [[ -f "$CONF_FILE" && "$FORCE_CONFIG" != "1" ]]; then
+    error "已有配置 ${CONF_FILE}。要用新的账号/端口覆盖（多线路会恢复为单线路），请加 --force；只改端口可用 port 命令"
+  fi
+  return 0
+}
+
 usage() {
   echo "用法: $0 [install|check|info|port|lines|start|stop|restart|log|uninstall]"
+  echo "      $0 install -u 用户名 -p 密码 -s SOCKS5端口 -H HTTP端口 [-f]   # 不填的项用默认值；-f 覆盖已有配置"
   echo "      $0 lines [port|ip]  # 每个 IP 一条线路：port=按端口区分，ip=按 IP 区分；lines off 恢复单线路"
   echo "      $0 addip 1.2.3.4 1.2.3.10-20   # 绑定额外 IP 并建立多线路"
   echo "      $0 port <SOCKS5端口> <HTTP端口>   # 端口填 r 随机、0 关闭"
@@ -1200,7 +1239,7 @@ main() {
 
   case "$cmd" in
     menu)            menu ;;
-    install)         do_install ;;
+    install)         shift $(( $# > 0 ? 1 : 0 )); parse_install_args "$@"; do_install ;;
     check|status)    check_status; exit $(( CHECK_FAIL > 0 ? 1 : 0 )) ;;
     info)            show_info ;;
     port|ports)      change_ports "${2:-}" "${3:-}" ;;
@@ -1210,6 +1249,7 @@ main() {
     log|logs)        show_log ;;
     uninstall)       uninstall ;;
     -h|--help|help)  usage ;;
+    -*)              parse_install_args "$@"; do_install ;;   # 直接传参数，如 -u a -p b
     *)               usage; exit 1 ;;
   esac
 }
